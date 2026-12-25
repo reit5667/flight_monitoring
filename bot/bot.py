@@ -28,6 +28,7 @@ from telegram import (
     WebAppInfo,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -107,6 +108,8 @@ _SCHENGEN_AIRPORTS: frozenset[str] = frozenset({
 })
 
 # callback_data prefixes (kept short — Telegram limit 64 bytes)
+_COUNTRY_SEARCH_TIMEOUT_SEC = 40
+
 _CB_PAX     = "pax"   # pax:{adults}
 _CB_ROUTE   = "route" # route:{route_id}:{origin}:{dest}:{date_from}:{date_to}:{adults}
 _CB_CUSTOM  = "cr"    # cr:{adults}  — free-form route entry
@@ -158,6 +161,14 @@ _STATE_AWAITING_DEST   = "awaiting_dest"    # {"adults": int, "origin": str} —
 # Calendar widget
 # ---------------------------------------------------------------------------
 
+def _calendar_prompt(org: str, dst: str, step: str, from_date: str = "X") -> str:
+    """Text above the calendar. Telegram sizes the buttons by its width, so both steps keep it on one long line."""
+    label = f"<b>{route_label(org, dst)}</b>"
+    if step == "f":
+        return f"{label}  —  выберите дату вылета (от):"
+    return f"{label}  —  от <b>{date.fromisoformat(from_date):%d.%m.%Y}</b>, выберите дату возвращения (до):"
+
+
 def _build_calendar(
     year: int, month: int,
     step: str,           # "f" = picking from-date, "t" = picking to-date
@@ -171,9 +182,6 @@ def _build_calendar(
     next_y, next_m = (year, month + 1) if month < 12 else (year + 1, 1)
 
     title = f"{_MONTHS_RU[month]} {year}"
-    if step == "t" and from_date != "X":
-        fd = date.fromisoformat(from_date)
-        title += f"  (от {fd.strftime('%d.%m')})"
 
     header = [
         InlineKeyboardButton("◀", callback_data=f"{_CB_CAL_NAV}:{nav_base}:{prev_y}:{prev_m}"),
@@ -198,8 +206,7 @@ def _build_calendar(
                 elif step == "t" and from_date != "X" and d < date.fromisoformat(from_date):
                     row.append(InlineKeyboardButton("·", callback_data="noop"))
                 else:
-                    label = f"[{day}]" if step == "t" and from_date != "X" and str(d) == from_date else str(day)
-                    row.append(InlineKeyboardButton(label, callback_data=f"{_CB_CAL_DAY}:{day_base}:{day}"))
+                    row.append(InlineKeyboardButton(str(day), callback_data=f"{_CB_CAL_DAY}:{day_base}:{day}"))
         day_rows.append(row)
 
     rows = [header, dow_header] + day_rows
@@ -480,17 +487,24 @@ async def _fetch_best_country_route(
 ) -> tuple[list[dict], str, str]:
     """Search all origin×dest combos via SerpApi in parallel, return (best_items, best_org, best_dst)."""
     combos = [(o, d) for o in origins for d in dests]
+    # A slow pair must not hold back the others: whatever arrived in time is compared
     results = await asyncio.gather(
-        *[_fetch_flights_live(o, d, departure_date, adults) for o, d in combos],
+        *[
+            asyncio.wait_for(_fetch_flights_live(o, d, departure_date, adults), _COUNTRY_SEARCH_TIMEOUT_SEC)
+            for o, d in combos
+        ],
         return_exceptions=True,
     )
+    failed = sum(isinstance(items, BaseException) for items in results)
+    if failed:
+        logger.warning("country search: %d of %d pairs failed or timed out", failed, len(combos))
 
     best_items: list[dict] = []
     best_org, best_dst = origins[0], dests[0]
     best_price = float("inf")
 
     for (o, d), items in zip(combos, results):
-        if isinstance(items, Exception) or not items:
+        if isinstance(items, BaseException) or not items:
             continue
         cheapest = min(items, key=lambda x: x["price"])
         if cheapest["price"] < best_price:
@@ -518,7 +532,7 @@ def _has_schengen_transit(item: dict) -> bool:
 
     Аэропорты маршрута закодированы в параметре t= ссылки в виде SGNPEKWAWBGYBEG.
     """
-    link = item.get("link", "")
+    link = item.get("link") or ""  # у рейсов из Google Flights ссылки нет (None)
     # Извлекаем строку аэропортов из параметра t= (формат: ...1505SGNPEKWAWBGYBEG_...)
     import re
     m = re.search(r"[A-Z]{3}(?:[A-Z]{3})+", link)
@@ -787,7 +801,7 @@ async def _show_calendar_from(query, rid: str, org: str, dst: str, adt: str) -> 
     y, m = _first_available_month()
     kb = _build_calendar(y, m, "f", rid, org, dst, adt)
     await query.edit_message_text(
-        f"<b>{org} → {dst}</b>  —  выберите дату вылета (от):",
+        _calendar_prompt(org, dst, "f"),
         reply_markup=kb, parse_mode=ParseMode.HTML,
     )
 
@@ -1031,6 +1045,7 @@ def _city_suggest_keyboard(query: str, adults: str, step: str) -> InlineKeyboard
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle free-form route input with city suggestions."""
     text = update.message.text.strip()
+    context.user_data.pop("country_search", None)
 
     # Шаг 2: ждём город назначения
     dest_state = context.user_data.get(_STATE_AWAITING_DEST)
@@ -1202,6 +1217,7 @@ async def cb_route(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     _, rid, org, dst, _df, _dt, adt = parts
+    context.user_data.pop("country_search", None)  # an unfinished country search must not replace this route
     await _show_calendar_from(query, rid, org, dst, adt)
 
 
@@ -1215,8 +1231,7 @@ async def cb_cal_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     _, rid, org, dst, adt, step, from_date, y, m = parts
     kb = _build_calendar(int(y), int(m), step, rid, org, dst, adt, from_date)
 
-    prompt = (f"<b>{org} → {dst}</b>  —  выберите дату вылета ({'от' if step == 'f' else 'до'}):")
-    await query.edit_message_text(prompt, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await query.edit_message_text(_calendar_prompt(org, dst, step, from_date), reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
 async def cb_cal_day(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1233,8 +1248,7 @@ async def cb_cal_day(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # From-date chosen → show calendar for to-date, same month
         kb = _build_calendar(int(y), int(m), "t", rid, org, dst, adt, str(selected))
         await query.edit_message_text(
-            f"<b>{org} → {dst}</b>  от <b>{selected.strftime('%d.%m.%Y')}</b>\n"
-            "Выберите дату возвращения (до):",
+            _calendar_prompt(org, dst, "t", str(selected)),
             reply_markup=kb, parse_mode=ParseMode.HTML,
         )
     else:
@@ -1309,6 +1323,7 @@ async def cb_city_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     # cp:{adults}:{step}:{iata}
     _, adults, step, iata = query.data.split(":")
+    context.user_data.pop("country_search", None)
 
     if step == "origin":
         # Выбрали город отправления — ждём назначение
@@ -1652,6 +1667,21 @@ async def post_init(app: Application) -> None:
     ])
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Without this handler a failed search leaves the user looking at "Ищу…" forever."""
+    logger.error("Unhandled error in bot handler", exc_info=context.error)
+    # Pressing the same button twice is harmless
+    if isinstance(context.error, BadRequest) and "not modified" in str(context.error).lower():
+        return
+    if isinstance(update, Update) and update.effective_chat:
+        try:
+            await context.bot.send_message(
+                update.effective_chat.id, "Что-то пошло не так. Попробуйте ещё раз: /search",
+            )
+        except TelegramError:
+            logger.exception("Failed to report the error to the user")
+
+
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token or token == "your_bot_token_here":
@@ -1694,6 +1724,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_filter_tog,         pattern=rf"^{_CB_FILTER_TOG}:"))
     app.add_handler(CallbackQueryHandler(cb_filter_done,        pattern=rf"^{_CB_FILTER_DONE}$"))
     app.add_handler(CallbackQueryHandler(lambda u, c: u.callback_query.answer(), pattern=r"^noop$"))
+
+    app.add_error_handler(on_error)
 
     logger.info("Bot started")
     app.run_polling()
