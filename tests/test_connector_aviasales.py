@@ -93,12 +93,11 @@ async def test_fetch_raw_returns_json_on_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_returns_empty_when_no_raw(monkeypatch):
-    """_fetch returns [] when fetch_raw gives None."""
+async def test_fetch_reports_failure_when_no_raw(monkeypatch):
+    """fetch returns None (failure), not [], when fetch_raw gives None."""
     monkeypatch.setenv("TRAVELPAYOUTS_TOKEN", "your_token_here")
     c = AviasalesConnector()
-    flights = await c._fetch(ROUTE, MAPPING)
-    assert flights == []
+    assert await c.fetch(ROUTE, MAPPING) is None
 
 
 @pytest.mark.asyncio
@@ -110,12 +109,50 @@ async def test_fetch_calls_save_raw_and_parser(tmp_path, monkeypatch):
 
     c = AviasalesConnector()
     with patch.object(c, "fetch_raw", new=AsyncMock(return_value=SAMPLE_RESPONSE)):
-        flights = await c._fetch(ROUTE, MAPPING)
+        flights = await c._fetch(ROUTE.model_copy(update={"date_to": ROUTE.date_from}), MAPPING)
 
     assert len(flights) == 1
     assert flights[0].price.to_eng_string() == "125"
     saved = list((tmp_path / "raw_storage" / "aviasales" / "1").glob("*.json"))
     assert len(saved) == 1
+
+
+def _response(*items: tuple[str, int]) -> dict:
+    sample = SAMPLE_RESPONSE["data"][0]
+    return {
+        "success": True,
+        "currency": "rub",
+        "data": [sample | {"departure_at": dep, "price": price} for dep, price in items],
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_covers_every_month_and_keeps_cheapest_duplicate():
+    year = date.today().year + 1
+    route = ROUTE.model_copy(update={"date_from": date(year, 11, 20), "date_to": date(year + 1, 1, 5)})
+    fetch_raw = AsyncMock(side_effect=[
+        _response((f"{year}-11-25T10:00:00+07:00", 100), (f"{year}-11-25T10:00:00+07:00", 150)),
+        _response(),
+        _response((f"{year + 1}-01-03T10:00:00+07:00", 90)),
+    ])
+    c = AviasalesConnector()
+    with patch.object(c, "fetch_raw", new=fetch_raw), patch("connectors.aviasales.save_raw"):
+        flights = await c.fetch(route, MAPPING)
+
+    assert [call.args[2] for call in fetch_raw.call_args_list] == [
+        date(year, 11, 1), date(year, 12, 1), date(year + 1, 1, 1),
+    ]
+    assert sorted(int(f.price) for f in flights) == [90, 100]
+
+
+@pytest.mark.asyncio
+async def test_fetch_fails_as_a_whole_when_one_month_fails():
+    year = date.today().year + 1
+    route = ROUTE.model_copy(update={"date_from": date(year, 3, 1), "date_to": date(year, 4, 30)})
+    c = AviasalesConnector()
+    ok = _response((f"{year}-03-05T10:00:00+07:00", 100))
+    with patch.object(c, "fetch_raw", new=AsyncMock(side_effect=[ok, None])), patch("connectors.aviasales.save_raw"):
+        assert await c.fetch(route, MAPPING) is None
 
 
 @pytest.mark.slow

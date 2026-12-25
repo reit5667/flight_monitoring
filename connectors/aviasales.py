@@ -62,9 +62,19 @@ class AviasalesConnector(BaseConnector):
             return None
 
     async def _fetch(self, route: Route, mapping: SourceMapping) -> list[Flight]:
-        raw = await self.fetch_raw(route, mapping)
-        if raw is None:
-            return []
+        route_id = route.route_id or 0
+        cheapest: dict[tuple, Flight] = {}
 
-        save_raw(raw, self.source_name, route.route_id or 0)
-        return parse_aviasales(raw, route.route_id or 0)
+        for month in route.search_months(date.today()):
+            raw = await self.fetch_raw(route, mapping, month)
+            # A partial result would make CDC delete the missing month, so fail the whole fetch
+            if raw is None or not raw.get("success"):
+                raise RuntimeError(f"aviasales returned no valid response for {month:%Y-%m}")
+
+            save_raw(raw, self.source_name, route_id)
+            for flight in parse_aviasales(raw, route_id):
+                key = (flight.flight_number, flight.departure_time)
+                if key not in cheapest or flight.price < cheapest[key].price:
+                    cheapest[key] = flight
+
+        return list(cheapest.values())

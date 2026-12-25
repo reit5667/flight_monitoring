@@ -196,3 +196,18 @@ async def test_pipeline_result_has_duration():
 
     assert isinstance(result.duration_seconds, float)
     assert result.duration_seconds >= 0
+
+
+@pytest.mark.asyncio
+async def test_pipeline_failed_source_keeps_snapshot():
+    """A source outage (None) must not turn into DELETE events."""
+    with patch("scheduler.pipeline._load_route", return_value=_make_route()):
+        with patch("scheduler.pipeline.run_search_for_route", new=AsyncMock(return_value={"aviasales": None})):
+            with patch("scheduler.pipeline._load_current_flights", return_value=[_make_flight()]):
+                with patch("scheduler.pipeline.apply_cdc_to_current") as mock_apply:
+                    result = await run_pipeline_for_route(1)
+
+    mock_apply.assert_not_called()
+    assert result.events_count["DELETE"] == 0
+    assert result.sources_processed == []
+    assert result.errors == ["source=aviasales: fetch failed"]

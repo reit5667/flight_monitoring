@@ -109,6 +109,13 @@ async def run_pipeline_for_route(route_id: int) -> PipelineResult:
     )
 
     for source, new_flights in search_results.items():
+        if new_flights is None:
+            # Keep the previous snapshot: an outage is not "all flights disappeared"
+            logger.warning("pipeline: route_id=%d source=%s fetch failed, snapshot kept", route_id, source)
+            errors.append(f"source={source}: fetch failed")
+            connector_requests_total.labels(source=source, status="error").inc()
+            continue
+
         source_start = datetime.now(timezone.utc)
         logger.info("pipeline: route_id=%d source=%s flights_fetched=%d", route_id, source, len(new_flights))
 
@@ -136,7 +143,7 @@ async def run_pipeline_for_route(route_id: int) -> PipelineResult:
                             await send_notification(trigger.message)
 
                 # Check per-user subscriptions for price alerts
-                await check_subscriptions(events, route_id)
+                await check_subscriptions(previous_flights, new_flights, route_id)
 
                 apply_cdc_to_current(events, new_flights)
                 logger.info("pipeline: route_id=%d source=%s apply_cdc_to_current done", route_id, source)

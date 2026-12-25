@@ -129,18 +129,19 @@ async def test_empty_mappings_returns_empty_dict():
 
 
 @pytest.mark.asyncio
-async def test_connector_returns_empty_list_on_failure():
-    """If connector returns [] (e.g., scraping failed), result key still present with empty list."""
+@pytest.mark.parametrize("fetched", [[], None])
+async def test_empty_and_failed_sources_stay_distinguishable(fetched):
+    """[] (no flights) and None (source failed) both reach the pipeline unchanged."""
     conn_p, route_p, map_p = _patch_db(mappings=[
         SourceMapping(id=1, route_id=1, source="aviasales", source_origin="HAN", source_destination="KUL"),
     ])
     with conn_p, route_p, map_p:
         with patch("planner.search_planner._CONNECTOR_REGISTRY", {
-            "aviasales": MagicMock(fetch=AsyncMock(return_value=[])),
+            "aviasales": MagicMock(fetch=AsyncMock(return_value=fetched)),
         }):
             result = await run_search_for_route(1)
 
-    assert result == {"aviasales": []}
+    assert result == {"aviasales": fetched}
 
 
 @pytest.mark.asyncio

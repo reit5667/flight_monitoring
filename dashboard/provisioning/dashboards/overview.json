@@ -37,7 +37,7 @@
             "matcher": {"id": "byName", "options": "price"},
             "properties": [
               {"id": "displayName", "value": "Цена (USD)"},
-              {"id": "unit", "value": "currencyUSD"},
+              {"id": "unit", "value": "currencyRUB"},
               {"id": "custom.width", "value": 120}
             ]
           },
@@ -95,7 +95,7 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT\n  fc.price::float AS price,\n  r.origin || ' → ' || r.destination AS route,\n  fc.airline,\n  fc.flight_number,\n  fc.departure_time,\n  fc.source\nFROM flights_current fc\nJOIN routes r ON r.route_id = fc.route_id\nORDER BY fc.price ASC\nLIMIT 5",
+          "rawSql": "SELECT\n  fc.price::float AS price,\n  r.origin || ' → ' || r.destination AS route,\n  fc.airline,\n  fc.flight_number,\n  fc.departure_time,\n  fc.provider AS source\nFROM flights_current fc\nJOIN routes r ON r.route_id = fc.route_id\nWHERE fc.currency = 'RUB'\nORDER BY fc.price ASC\nLIMIT 5",
           "refId": "A",
           "sql": {"columns": [], "groupBy": [], "limit": 50}
         }

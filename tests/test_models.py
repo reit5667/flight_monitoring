@@ -78,7 +78,7 @@ def test_route_valid():
         date_from=date(2026, 7, 1),
         date_to=date(2026, 7, 31),
     )
-    assert r.currency == "USD"
+    assert r.currency == "RUB"
     assert r.enabled is True
 
 

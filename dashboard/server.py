@@ -38,6 +38,7 @@ def _load_history(origin: str, dest: str, days: int = 30) -> list[dict]:
                 JOIN routes r ON r.route_id = fh.route_id
                 WHERE r.origin = %s AND r.destination = %s
                   AND fh.valid_from >= %s
+                  AND fh.currency = 'RUB'  -- the page shows ₽
                 GROUP BY DATE(valid_from)
                 ORDER BY day
                 """,

@@ -15,6 +15,9 @@ _THRESHOLD_PCT = float(os.getenv("PRICE_DROP_THRESHOLD_PCT", "15"))
 _ROLLING_WINDOW_DAYS = 30
 
 
+_CURRENCY_SIGNS = {"RUB": "₽", "USD": "$"}
+
+
 class NotificationTrigger(BaseModel):
     rule_type: str          # "SIGNIFICANT_DROP" | "HISTORICAL_MIN"
     flight_key: str
@@ -26,7 +29,7 @@ class NotificationTrigger(BaseModel):
     message: str            # pre-formatted HTML for Telegram
 
 
-def _get_rolling_average(conn, route_id: int, source: str) -> float | None:
+def _get_rolling_average(conn, route_id: int, source: str, currency: str) -> float | None:
     """AVG price for route+source over last 30 days from flights_history."""
     with conn.cursor() as cur:
         cur.execute(
@@ -35,20 +38,21 @@ def _get_rolling_average(conn, route_id: int, source: str) -> float | None:
             FROM flights_history
             WHERE route_id = %s
               AND provider = %s
+              AND currency = %s
               AND valid_from >= NOW() - INTERVAL '30 days'
             """,
-            (route_id, source),
+            (route_id, source, currency),
         )
         row = cur.fetchone()
     return float(row[0]) if row and row[0] is not None else None
 
 
-def _get_historical_min(conn, route_id: int, source: str) -> float | None:
+def _get_historical_min(conn, route_id: int, source: str, currency: str) -> float | None:
     """All-time MIN price for route+source from flights_history."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT MIN(price) FROM flights_history WHERE route_id = %s AND provider = %s",
-            (route_id, source),
+            "SELECT MIN(price) FROM flights_history WHERE route_id = %s AND provider = %s AND currency = %s",
+            (route_id, source, currency),
         )
         row = cur.fetchone()
     return float(row[0]) if row and row[0] is not None else None
@@ -56,16 +60,17 @@ def _get_historical_min(conn, route_id: int, source: str) -> float | None:
 
 def _format_message(rule_type: str, event: CdcEvent, route: Route, current: float, baseline: float) -> str:
     drop_pct = (baseline - current) / baseline * 100
+    sign = _CURRENCY_SIGNS.get(route.currency, route.currency)
     route_label = f"{route.origin} → {route.destination}"
 
     if rule_type == "HISTORICAL_MIN":
-        detail = f"📉 Новый минимум! Обычно ~<b>${baseline:.0f}</b> (−{drop_pct:.0f}%)"
+        detail = f"📉 Новый минимум! Обычно ~<b>{baseline:,.0f}{sign}</b> (−{drop_pct:.0f}%)"
     else:
-        detail = f"💥 Цена упала на <b>{drop_pct:.0f}%</b> (обычно ~${baseline:.0f})"
+        detail = f"💥 Цена упала на <b>{drop_pct:.0f}%</b> (обычно ~{baseline:,.0f}{sign})"
 
     return (
         f"✈️ <b>{route_label}</b>\n"
-        f"💰 <b>${current:.0f}</b>  {detail}\n"
+        f"💰 <b>{current:,.0f}{sign}</b>  {detail}\n"
         f"📡 {event.source}"
     )
 
@@ -82,7 +87,7 @@ def check_notification_rules(event: CdcEvent, route: Route, conn) -> Notificatio
     source = event.source
 
     # Rule 1 (highest priority): new all-time historical minimum
-    hist_min = _get_historical_min(conn, event.route_id, source)
+    hist_min = _get_historical_min(conn, event.route_id, source, route.currency)
     if hist_min is not None and current < hist_min:
         drop_pct = (hist_min - current) / hist_min * 100
         return NotificationTrigger(
@@ -97,7 +102,7 @@ def check_notification_rules(event: CdcEvent, route: Route, conn) -> Notificatio
         )
 
     # Rule 2: significant drop below 30-day rolling average
-    avg = _get_rolling_average(conn, event.route_id, source)
+    avg = _get_rolling_average(conn, event.route_id, source, route.currency)
     if avg is not None and avg > 0:
         drop_pct = (avg - current) / avg * 100
         if drop_pct >= _THRESHOLD_PCT:

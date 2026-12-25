@@ -58,7 +58,7 @@ async def test_fetch_returns_flights():
 
 
 @pytest.mark.asyncio
-async def test_fetch_returns_empty_on_exception(caplog):
+async def test_fetch_returns_none_on_exception(caplog):
     import logging
 
     class BrokenConnector(BaseConnector):
@@ -79,5 +79,5 @@ async def test_fetch_returns_empty_on_exception(caplog):
     with caplog.at_level(logging.ERROR):
         flights = await connector.fetch(route, mapping)
 
-    assert flights == []
+    assert flights is None  # [] would mean "the source has no flights"
     assert "failed" in caplog.text
