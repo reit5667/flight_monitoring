@@ -77,11 +77,15 @@ Prefect Scheduler
 - **`flights_history.provider`** — колонка называется `provider` (не `source`). `source` используется в маппингах и raw storage, но не в таблицах рейсов.
 - **Trip.com XHR-паттерн**: `/flights/api/` → `data.flightItineraryList`
 - **Agoda удалён** — WAF блокировал headless Playwright (302→404), функционально дублировал Trip.com. Оставлены Aviasales + Trip.com.
-- **Trip.com WAF (known limitation)** — headless=True получает 432, данных нет. Код падает gracefully (возвращает `[]`). Решение: playwright-stealth или proxy (не реализовано).
+- **Trip.com WAF (known limitation)** — headless=True получает 432, данных нет. Коннектор сообщает о сбое (`None`), прошлые цены сохраняются. Решение: playwright-stealth или proxy (не реализовано).
 - **`db.py`** — единый `get_conn()` для всего проекта. Импортировать как `from db import get_conn`. Раньше было 5 копий по модулям.
 - **Notifications подключены в pipeline.py** — `check_notification_rules` вызывается внутри `if events:` блока, ДО `apply_cdc_to_current`. Соединение открывается отдельно через `_get_conn()`.
 - **CDC — pure function** — engine.py не обращается к БД, только сравнивает списки
 - **Warehouse — три функции**: `apply_cdc_to_current` (flights_current), `append_history` (SCD Type 2), `save_cdc_events` (batch insert)
+- **Сбой источника ≠ пустой результат** — `fetch()` возвращает `None` при сбое и `[]`, когда рейсов нет. `None` не доходит до CDC, иначе все рейсы получили бы DELETE. Сбой одного месяца = сбой всего запроса
+- **Единая валюта — RUB** — `routes.currency`, подписки, бот и мини-приложение. Чтения `flights_history` фильтруют по `currency`: в старой истории есть USD
+- **Окно маршрута** — Aviasales опрашивается за каждый месяц от сегодня до `date_to` (`Route.search_months`). Подписка из бота продлевает окно и добавляет маппинг `aviasales`
+- **Подписки сравнивают лучшую цену в своём окне дат** до и после запуска, а не отдельные рейсы (`notifications/subscriptions.py`)
 - **Raw Storage всегда сохраняется** — можно перепарсить без повторного запроса
 - **source_route_mappings** — каждый источник может использовать свои коды аэропортов
 - **SCD Type 2 в flights_history** — история никогда не удаляется, только добавляется

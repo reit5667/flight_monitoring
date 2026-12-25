@@ -114,7 +114,7 @@ _CB_CAL_DAY = "cd"    # cd:{rid}:{org}:{dst}:{adt}:{step}:{from}:{y}:{m}:{d}
 _CB_CAL_NAV = "cn"    # cn:{rid}:{org}:{dst}:{adt}:{step}:{from}:{y}:{m}
 _CB_HIST    = "hist"  # hist:{route_id}:{origin}:{dest}
 _CB_ONEWAY  = "ow"    # ow:{rid}:{org}:{dst}:{adt}:{from_date}
-_CB_WATCH     = "watch"    # watch:{route_id}:{origin}:{dest}:{price_int}
+_CB_WATCH     = "watch"    # watch:{route_id}:{origin}:{dest}:{price_int}[:{yyyymmdd}:{yyyymmdd}]
 _CB_UNWATCH   = "unwatch"  # unwatch:{sub_id}
 _CB_CHEAPEST  = "cheap"    # cheap:{route_id}:{origin}:{dest}:{adults}:{year}:{month}
 _CB_CITY_PICK = "cp"       # cp:{adults}:{step}:{iata}  — выбор города из подсказок
@@ -245,7 +245,7 @@ def _load_price_history(route_id: int) -> dict:
                 """
                 SELECT DATE(valid_from) AS day, MIN(price::numeric) AS min_price
                 FROM flights_history
-                WHERE route_id = %s AND valid_from >= NOW() - INTERVAL '30 days'
+                WHERE route_id = %s AND currency = 'RUB' AND valid_from >= NOW() - INTERVAL '30 days'
                 GROUP BY DATE(valid_from)
                 ORDER BY day
                 """,
@@ -253,12 +253,12 @@ def _load_price_history(route_id: int) -> dict:
             )
             daily = [{"day": r[0], "price": float(r[1])} for r in cur.fetchall()]
 
-            cur.execute("SELECT MIN(price::numeric) FROM flights_history WHERE route_id = %s", (route_id,))
+            cur.execute("SELECT MIN(price::numeric) FROM flights_history WHERE route_id = %s AND currency = 'RUB'", (route_id,))
             row = cur.fetchone()
             all_time_min = float(row[0]) if row and row[0] else None
 
             cur.execute(
-                "SELECT valid_from FROM flights_history WHERE route_id = %s AND price::numeric = %s ORDER BY valid_from DESC LIMIT 1",
+                "SELECT valid_from FROM flights_history WHERE route_id = %s AND currency = 'RUB' AND price::numeric = %s ORDER BY valid_from DESC LIMIT 1",
                 (route_id, all_time_min),
             )
             row = cur.fetchone()
@@ -269,6 +269,8 @@ def _load_price_history(route_id: int) -> dict:
                 SELECT occurred_at, old_price, new_price FROM cdc_events
                 WHERE route_id = %s AND event_type = 'UPDATE'
                   AND old_price IS NOT NULL AND new_price IS NOT NULL
+                  AND occurred_at >= NOW() - INTERVAL '30 days'
+                  AND NOT changed_fields ? 'currency'
                 ORDER BY occurred_at DESC LIMIT 5
                 """,
                 (route_id,),
@@ -278,28 +280,54 @@ def _load_price_history(route_id: int) -> dict:
     return {"daily": daily, "all_time_min": all_time_min, "all_time_min_at": all_time_min_at, "changes": changes}
 
 
+def _monitoring_horizon() -> date:
+    """Date until which a route added today is monitored: the 1st, six months ahead."""
+    today = date.today()
+    return date(today.year + (today.month + 5) // 12, (today.month + 5) % 12 + 1, 1)
+
+
+def _ensure_monitored(cur, route_id: int, origin: str, dest: str) -> None:
+    """Give the route a price source and a date window that has not expired.
+
+    Without a source_route_mappings row the search planner skips the route.
+    Only Aviasales is added: Trip.com blocks headless browsers.
+    """
+    cur.execute(
+        """
+        INSERT INTO source_route_mappings (route_id, source, source_origin, source_destination)
+        VALUES (%s, 'aviasales', %s, %s)
+        ON CONFLICT (route_id, source) DO NOTHING
+        """,
+        (route_id, _remap_iata(origin), _remap_iata(dest)),
+    )
+    cur.execute(
+        "UPDATE routes SET date_to = GREATEST(date_to, %s) WHERE route_id = %s",
+        (_monitoring_horizon(), route_id),
+    )
+
+
 def _ensure_route(origin: str, dest: str) -> int:
     """Return existing route_id or insert a new monitoring route."""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT route_id FROM routes WHERE origin = %s AND destination = %s LIMIT 1",
+                "SELECT route_id FROM routes WHERE origin = %s AND destination = %s ORDER BY route_id LIMIT 1",
                 (origin, dest),
             )
             row = cur.fetchone()
             if row:
-                return row[0]
-            today = date.today()
-            six_months = date(today.year + (today.month + 5) // 12, (today.month + 5) % 12 or 12, 1)
-            cur.execute(
-                """
-                INSERT INTO routes (origin, destination, date_from, date_to, priority, enabled)
-                VALUES (%s, %s, %s, %s, 1, true)
-                RETURNING route_id
-                """,
-                (origin, dest, today, six_months),
-            )
-            route_id = cur.fetchone()[0]
+                route_id = row[0]
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO routes (origin, destination, date_from, date_to, currency, priority, enabled)
+                    VALUES (%s, %s, %s, %s, 'RUB', 1, true)
+                    RETURNING route_id
+                    """,
+                    (origin, dest, date.today(), _monitoring_horizon()),
+                )
+                route_id = cur.fetchone()[0]
+            _ensure_monitored(cur, route_id, origin, dest)
         conn.commit()
     return route_id
 
@@ -308,7 +336,17 @@ def _ensure_route(origin: str, dest: str) -> int:
 # Subscriptions DB helpers
 # ---------------------------------------------------------------------------
 
-def _save_subscription(chat_id: int, route_id: int, origin: str, dest: str, alert_price: float) -> None:
+def _save_subscription(
+    chat_id: int,
+    origin: str,
+    dest: str,
+    alert_price: float,
+    date_from: date | None = None,
+    date_to: date | None = None,
+) -> None:
+    """Subscribe to the best price for departures in [date_from, date_to]; None = any date."""
+    # Looked up by cities: after a country search the button's route_id is another pair's route
+    route_id = _ensure_route(origin, dest)
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -316,8 +354,15 @@ def _save_subscription(chat_id: int, route_id: int, origin: str, dest: str, aler
                 (chat_id, route_id),
             )
             cur.execute(
-                "INSERT INTO subscriptions (chat_id, route_id, origin, dest, alert_price) VALUES (%s, %s, %s, %s, %s)",
-                (chat_id, route_id, origin, dest, alert_price),
+                "INSERT INTO subscriptions (chat_id, route_id, origin, dest, alert_price, date_from, date_to) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (chat_id, route_id, origin, dest, alert_price, date_from, date_to),
+            )
+            # The monitored window must cover the subscribed dates (GREATEST/LEAST ignore NULL)
+            cur.execute(
+                "UPDATE routes SET date_from = LEAST(date_from, %s), date_to = GREATEST(date_to, %s) "
+                "WHERE route_id = %s",
+                (date_from, date_to, route_id),
             )
         conn.commit()
 
@@ -375,7 +420,7 @@ def _load_user_stats(chat_id: int) -> dict:
                 FROM subscriptions s
                 JOIN routes r ON r.route_id = s.route_id
                 JOIN flights_history fh ON fh.route_id = s.route_id
-                WHERE s.chat_id = %s
+                WHERE s.chat_id = %s AND fh.currency = 'RUB'
                 GROUP BY s.origin, s.dest
                 ORDER BY min_price
                 LIMIT 1
@@ -423,7 +468,7 @@ async def _fetch_flights(origin: str, dest: str, month: str) -> list[dict]:
 async def _fetch_flights_live(origin: str, dest: str, departure_date: str, adults: int = 1) -> list[dict]:
     """Fetch from Google Flights via SerpApi and return Travelpayouts-compatible dicts."""
     origin, dest = _remap_iata(origin), _remap_iata(dest)
-    offers = await fetch_serpapi_flights(origin, dest, departure_date, adults=adults)
+    offers = await fetch_serpapi_flights(origin, dest, departure_date, adults=adults, currency="RUB")
     return parse_serpapi_offers(offers)
 
 
@@ -585,11 +630,18 @@ def _format_history(data: dict, label: str) -> str:
     return "\n".join(lines)
 
 
-def _result_keyboard(rid: str, org: str, dst: str, best_price: int, adults: str = "1", visa_free: bool = True) -> InlineKeyboardMarkup:
+def _month_window(day: date) -> tuple[date, date]:
+    """From the given day to the end of its month."""
+    return day, day.replace(day=cal_module.monthrange(day.year, day.month)[1])
+
+
+def _result_keyboard(rid: str, org: str, dst: str, best_price: float, adults: str = "1", visa_free: bool = True,
+                     window: tuple[date, date] | None = None) -> InlineKeyboardMarkup:
     """Клавиатура под результатами поиска: «Следить», «Назад» и опционально «График»."""
+    dates = f":{window[0]:%Y%m%d}:{window[1]:%Y%m%d}" if window else ""
     watch_btn = InlineKeyboardButton(
-        f"🔔 Следить ({best_price:,}₽)",
-        callback_data=f"{_CB_WATCH}:{rid}:{org}:{dst}:{best_price}",
+        f"🔔 Следить ({best_price:,.0f}₽)",
+        callback_data=f"{_CB_WATCH}:{rid}:{org}:{dst}:{best_price:.0f}{dates}",
     )
     back_btn = InlineKeyboardButton(
         "← Назад к маршрутам",
@@ -897,6 +949,9 @@ async def cb_del_route_confirm(update: Update, context: ContextTypes.DEFAULT_TYP
                     await query.edit_message_text("Маршрут не найден.")
                     return
                 origin, dest, notes = row
+                # Collected prices reference the route with ON DELETE RESTRICT
+                for table in ("flights_current", "flights_history", "cdc_events", "raw_snapshots"):
+                    cur.execute(f"DELETE FROM {table} WHERE route_id = %s", (route_id,))
                 cur.execute("DELETE FROM routes WHERE route_id = %s", (route_id,))
             conn.commit()
     except Exception:
@@ -1235,7 +1290,8 @@ async def cb_cal_day(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         last = context.user_data.get("last_route_list", {})
         vf = last.get("visa_free", True)
         if best_price is not None:
-            keyboard = _result_keyboard(rid, org, dst, best_price, adults=last.get("adults", adt), visa_free=vf)
+            keyboard = _result_keyboard(rid, org, dst, best_price, adults=last.get("adults", adt), visa_free=vf,
+                                        window=(d_from, d_to))
         else:
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
                 "← К маршрутам", callback_data=f"{_CB_BACK_ROUTES}:{last.get('adults', adt)}:{int(vf)}"
@@ -1384,7 +1440,8 @@ async def cb_cheapest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     lines.append(f"\nЛучшая цена в месяце: <b>{best_price:,}₽</b>/чел")
 
     last = context.user_data.get("last_route_list", {})
-    keyboard_rows = list(_result_keyboard(rid, org, dst, int(best_price), adults=last.get("adults", adt), visa_free=last.get("visa_free", True)).inline_keyboard)
+    keyboard_rows = list(_result_keyboard(rid, org, dst, int(best_price), adults=last.get("adults", adt), visa_free=last.get("visa_free", True),
+                                          window=_month_window(date(year, month, 1))).inline_keyboard)
     # кнопка переключения на следующий месяц
     if month < 12:
         next_y, next_m = year, month + 1
@@ -1428,7 +1485,8 @@ async def cb_oneway(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     last = context.user_data.get("last_route_list", {})
     vf = last.get("visa_free", True)
     if best_price is not None:
-        keyboard = _result_keyboard(rid, org, dst, best_price, adults=last.get("adults", adt), visa_free=vf)
+        keyboard = _result_keyboard(rid, org, dst, best_price, adults=last.get("adults", adt), visa_free=vf,
+                                    window=_month_window(d_from))
     else:
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
             "← К маршрутам", callback_data=f"{_CB_BACK_ROUTES}:{last.get('adults', adt)}:{int(vf)}"
@@ -1495,12 +1553,14 @@ async def cb_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await query.answer()
 
     parts = query.data.split(":")
-    _, route_id, origin, dest, price_str = parts
+    _, _, origin, dest, price_str = parts[:5]
+    # Buttons sent before date windows existed have no dates
+    date_from, date_to = (date.fromisoformat(p) for p in parts[5:7]) if len(parts) >= 7 else (None, None)
     chat_id = query.from_user.id
     alert_price = float(price_str)
 
     try:
-        _save_subscription(chat_id, int(route_id), origin, dest, alert_price)
+        _save_subscription(chat_id, origin, dest, alert_price, date_from, date_to)
     except Exception:
         logger.exception("Failed to save subscription")
         await query.answer("Не удалось сохранить подписку.", show_alert=True)

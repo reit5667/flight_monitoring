@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 
 from playwright.async_api import async_playwright, Response
 
@@ -57,17 +58,18 @@ class TripConnector(BaseConnector):
         return captured
 
     async def _fetch(self, route: Route, mapping: SourceMapping) -> list[Flight]:
+        if route.date_to < date.today():
+            return []
         raw = await self.fetch_raw(route, mapping)
         if raw is None:
-            logger.warning("trip: no XHR data captured for %s->%s",
-                           mapping.source_origin, mapping.source_destination)
-            return []
+            # Usually the WAF block (HTTP 432), not an empty result
+            raise RuntimeError("trip: no XHR data captured")
         save_raw(raw, self.source_name, route.route_id or 0)
         return parse_trip(raw, route.route_id or 0)
 
 
 def _search_url(mapping: SourceMapping, route: Route) -> str:
-    dep = route.date_from.strftime("%Y%m%d")
+    dep = max(route.date_from, date.today()).strftime("%Y%m%d")
     return (
         f"{_SEARCH_BASE}?flightWay=Oneway&classType=Economy"
         f"&from={mapping.source_origin}&to={mapping.source_destination}"

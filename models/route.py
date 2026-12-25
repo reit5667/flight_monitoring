@@ -13,11 +13,20 @@ class Route(BaseModel):
     date_from: date
     date_to: date
     max_price: Decimal | None = None
-    currency: str = "USD"
+    currency: str = "RUB"
     priority: int = 100
     search_interval: int = 60
     enabled: bool = True
     notes: str | None = None
+
+    def search_months(self, today: date) -> list[date]:
+        """First days of every month in the date window that has not passed yet."""
+        month = max(self.date_from, today).replace(day=1)
+        months = []
+        while month <= self.date_to and self.date_to >= today:
+            months.append(month)
+            month = date(month.year + month.month // 12, month.month % 12 + 1, 1)
+        return months
 
 
 class SourceMapping(BaseModel):

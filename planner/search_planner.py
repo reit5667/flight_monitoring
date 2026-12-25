@@ -50,12 +50,13 @@ def _load_enabled_mappings(conn, route_id: int) -> list[SourceMapping]:
     return [SourceMapping(**dict(zip(cols, row))) for row in rows]
 
 
-async def run_search_for_route(route_id: int) -> dict[str, list[Flight]]:
+async def run_search_for_route(route_id: int) -> dict[str, list[Flight] | None]:
+    """Return flights per source; None marks a source that failed."""
     with _get_conn() as conn:
         route = _load_route(conn, route_id)
         mappings = _load_enabled_mappings(conn, route_id)
 
-    results: dict[str, list[Flight]] = {}
+    results: dict[str, list[Flight] | None] = {}
 
     for mapping in mappings:
         connector = _CONNECTOR_REGISTRY.get(mapping.source)

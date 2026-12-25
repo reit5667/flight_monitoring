@@ -46,7 +46,7 @@
               {"color": "red", "value": 80}
             ]
           },
-          "unit": "currencyUSD"
+          "unit": "currencyRUB"
         },
         "overrides": []
       },
@@ -64,7 +64,7 @@
           },
           "editorMode": "code",
           "format": "time_series",
-          "rawSql": "SELECT\n  valid_from AS \"time\",\n  price::float AS \"Цена\",\n  provider AS metric\nFROM flights_history\nWHERE\n  route_id = $route_id\n  AND $__timeFilter(valid_from)\nORDER BY valid_from",
+          "rawSql": "SELECT\n  valid_from AS \"time\",\n  price::float AS \"Цена\",\n  provider AS metric\nFROM flights_history\nWHERE\n  route_id = $route_id AND currency = 'RUB'\n  AND $__timeFilter(valid_from)\nORDER BY valid_from",
           "refId": "A",
           "sql": {"columns": [], "groupBy": [], "limit": 50}
         }
@@ -85,7 +85,7 @@
             "mode": "absolute",
             "steps": [{"color": "green", "value": null}]
           },
-          "unit": "currencyUSD"
+          "unit": "currencyRUB"
         },
         "overrides": []
       },
@@ -111,7 +111,7 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT MIN(price::float) AS \"Мин. цена (всё время)\"\nFROM flights_history\nWHERE route_id = $route_id",
+          "rawSql": "SELECT MIN(price::float) AS \"Мин. цена (всё время)\"\nFROM flights_history\nWHERE route_id = $route_id AND currency = 'RUB'",
           "refId": "A",
           "sql": {"columns": [], "groupBy": [], "limit": 50}
         }
@@ -132,7 +132,7 @@
             "mode": "absolute",
             "steps": [{"color": "blue", "value": null}]
           },
-          "unit": "currencyUSD",
+          "unit": "currencyRUB",
           "decimals": 0
         },
         "overrides": []
@@ -159,7 +159,7 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT ROUND(AVG(price::float)::numeric, 0)::float AS \"Ср. цена (7 дней)\"\nFROM flights_history\nWHERE\n  route_id = $route_id\n  AND valid_from >= NOW() - INTERVAL '7 days'",
+          "rawSql": "SELECT ROUND(AVG(price::float)::numeric, 0)::float AS \"Ср. цена (7 дней)\"\nFROM flights_history\nWHERE\n  route_id = $route_id AND currency = 'RUB'\n  AND valid_from >= NOW() - INTERVAL '7 days'",
           "refId": "A",
           "sql": {"columns": [], "groupBy": [], "limit": 50}
         }
